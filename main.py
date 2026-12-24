@@ -54,6 +54,24 @@ from telegram.error import (
 from torrent_search.wrapper import TorrentSearchApi
 
 # --------------------------------------------------------------------------
+# Source availability patches
+# --------------------------------------------------------------------------
+# apibay.org (TPB) answers 403 to every request from these runners, and the
+# non-.la 1337x mirrors sit behind a JS challenge (also 403). Dropping them
+# only removes dead round trips / warning noise; 1337x.la stays.
+try:
+    from torrent_search.wrapper import api_client as _ts_api
+    from torrent_search.wrapper import parser as _ts_parser
+
+    _ts_api.SOURCES[:] = [s for s in _ts_api.SOURCES if s != "apibay.org"]
+    _ts_parser.POPULAR_SOURCES.pop("apibay.org", None)
+    _working_1337 = [h for h in _ts_parser.X1337_HOSTS if h == "1337x.la"]
+    if _working_1337:
+        _ts_parser.X1337_HOSTS[:] = _working_1337
+except Exception:  # pragma: no cover - library internals may change
+    pass
+
+# --------------------------------------------------------------------------
 # Configuration (environment first, safe defaults second)
 # --------------------------------------------------------------------------
 
@@ -101,6 +119,13 @@ SEND_INTERVAL = _env_float("SEND_INTERVAL_SECONDS", 3.2)  # ~18.7 msg/min
 SEND_JITTER = _env_float("SEND_JITTER_SECONDS", 0.5)
 POPULAR_PER_SOURCE = _env_int("POPULAR_PER_SOURCE", 100)
 SEARCHES_PER_RUN = _env_int("SEARCHES_PER_RUN", 4)
+# Backfill pages from deep catalogues until the queue has roughly this many
+# ready items. That is what keeps a run at ~300+ sends instead of stopping
+# after the handful of new items on the front pages. 0 disables backfill.
+TARGET_QUEUE = _env_int("TARGET_QUEUE", 320)
+BACKFILL_MAX_FETCHES = _env_int("BACKFILL_MAX_FETCHES", 24)
+BACKFILL_DEFAULTS = {"nyaa": 1, "eztv": 1, "yts": 15}
+BACKFILL_ORDER = ("nyaa", "eztv", "yts")
 MAX_QUEUE = _env_int("MAX_QUEUE", 6000)
 MAGNET_STORE_CHARS = _env_int("MAGNET_STORE_CHARS", 400)  # keep state small
 MAX_ATTEMPTS = _env_int("MAX_ATTEMPTS", 4)
@@ -301,6 +326,7 @@ class State:
         self.sent: set[str] = set()
         self.queue: dict[str, dict] = {}
         self.cursor: int = 0
+        self.backfill: dict[str, int] = dict(BACKFILL_DEFAULTS)
 
     # -- load ---------------------------------------------------------
     def load(self) -> None:
@@ -328,6 +354,15 @@ class State:
             try:
                 meta = json.loads(META_FILE.read_text(encoding="utf-8"))
                 self.cursor = int(meta.get("cursor", 0))
+                raw_backfill = meta.get("backfill")
+                if isinstance(raw_backfill, dict):
+                    for name, default in BACKFILL_DEFAULTS.items():
+                        try:
+                            self.backfill[name] = max(
+                                1, int(raw_backfill.get(name, default))
+                            )
+                        except (TypeError, ValueError):
+                            self.backfill[name] = default
             except (OSError, ValueError, json.JSONDecodeError):
                 self.cursor = 0
 
@@ -408,6 +443,7 @@ class State:
             META_FILE,
             {
                 "cursor": self.cursor,
+                "backfill": dict(self.backfill),
                 "sent": len(self.sent),
                 "queue": len(self.queue),
                 "updated": datetime.now(timezone.utc).isoformat(timespec="seconds"),
@@ -497,6 +533,102 @@ async def send_one(bot: Bot, text: str) -> str:
 # --------------------------------------------------------------------------
 
 
+# --------------------------------------------------------------------------
+# Backfill (deep catalogue pages)
+# --------------------------------------------------------------------------
+# The search API has no pagination, so the front pages dry up quickly once a
+# few thousand links are sent. These fetchers walk the deep paginated
+# catalogues (YTS JSON pages ~100 movies each, EZTV API pages of 100, Nyaa
+# HTML pages of 75) and persist a per-source page cursor in meta.json.
+# YTS starts at page 15 because earlier pages are already covered by the
+# popular listing + rotating searches; the cursor moves forward each run.
+
+
+async def fetch_yts_page(tp, page: int):
+    raw = await tp._get_first(
+        tp.YTS_HOSTS,
+        "/api/v2/list_movies.json",
+        {"limit": "50", "sort_by": "date_added", "page": str(page)},
+    )
+    data = json.loads(raw)
+    if not ((data.get("data") or {}).get("movies") or []):
+        return None
+    text = tp._format(tp.yts_rows(data))
+    return tp.extract_torrents([f"SOURCE -> yts.mx\n{text}"])
+
+
+async def fetch_eztv_page(tp, page: int):
+    data = await tp._get_json(
+        "https://eztvx.to/api/get-torrents", {"limit": "100", "page": str(page)}
+    )
+    if not isinstance(data, dict) or not data.get("torrents"):
+        return None
+    text = tp._format(tp.eztv_rows(data))
+    return tp.extract_torrents([f"SOURCE -> eztvx.to\n{text}"])
+
+
+async def fetch_nyaa_page(tp, page: int):
+    # Default ordering = newest uploads first; 75 rows per page.
+    html_text = await tp._get_text("https://nyaa.si/", {"page": str(page)})
+    rows = tp.nyaa_html_rows(html_text)
+    if not rows:
+        return None
+    text = tp._format(rows)
+    return tp.extract_torrents([f"SOURCE -> nyaa.si\n{text}"])
+
+
+async def collect_backfill(state: State, deadline: float) -> int:
+    if TARGET_QUEUE <= 0 or len(state.queue) >= TARGET_QUEUE:
+        return 0
+    try:
+        from torrent_search.wrapper import parser as tp
+        await asyncio.wait_for(tp.ensure_trackers(), timeout=30)
+    except Exception as exc:  # noqa: BLE001 - backfill is optional
+        LOG.warning("backfill غیرفعال شد: %s", exc)
+        return 0
+
+    fetchers = {
+        "nyaa": fetch_nyaa_page,
+        "eztv": fetch_eztv_page,
+        "yts": fetch_yts_page,
+    }
+    added = 0
+    empty = 0
+    for attempt in range(BACKFILL_MAX_FETCHES):
+        if time.monotonic() >= deadline or len(state.queue) >= TARGET_QUEUE:
+            break
+        name = BACKFILL_ORDER[attempt % len(BACKFILL_ORDER)]
+        page = state.backfill.get(name, BACKFILL_DEFAULTS[name])
+        try:
+            torrents = await asyncio.wait_for(
+                fetchers[name](tp, page), timeout=30
+            )
+        except Exception as exc:  # noqa: BLE001 - one bad page must not stop run
+            LOG.warning("backfill %s صفحه %d ناموفق: %s", name, page, exc)
+            empty += 1
+            if empty >= 6:
+                break
+            continue
+        if not torrents:
+            # End of catalogue: wrap around to page 1 next time.
+            state.backfill[name] = 1
+            empty += 1
+            if empty >= 6:
+                break
+            continue
+        fresh = sum(
+            1 for torrent in torrents if state.add(torrent, f"backfill:{name}")
+        )
+        state.backfill[name] = page + 1
+        added += fresh
+        empty = 0
+        LOG.info(
+            "backfill %s ص%d: %d آیتم، %d جدید (صف: %d)",
+            name, page, len(torrents), fresh, len(state.queue),
+        )
+    return added
+
+
 async def collect(api: TorrentSearchApi, state: State, deadline: float) -> int:
     added = 0
 
@@ -530,6 +662,12 @@ async def collect(api: TorrentSearchApi, state: State, deadline: float) -> int:
         fresh = sum(1 for torrent in results if state.add(torrent, query))
         added += fresh
         LOG.info("جستجو '%s': %d نتیجه، %d جدید", query, len(results), fresh)
+
+    # Fill the rest of the queue from the deep paginated catalogues.
+    backfilled = await collect_backfill(state, deadline)
+    if backfilled:
+        added += backfilled
+        LOG.info("backfill: %d آیتم جدید (صف: %d)", backfilled, len(state.queue))
 
     return added
 

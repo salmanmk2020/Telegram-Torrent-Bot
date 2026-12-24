@@ -76,6 +76,7 @@ jobs:
           LIMIT: ${{ inputs.limit }}
           RUN_BUDGET_SECONDS: "1500"   # ۲۵ دقیقه سقف کل اجرا
           SEARCH_BUDGET_SECONDS: "300" # ۵ دقیقه سقف جستجو
+          TARGET_QUEUE: "320"          # صف تا این تعداد از صفحات عمیق پر می‌شود
         run: python main.py
 
       - name: Persist state
